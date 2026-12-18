@@ -174,6 +174,15 @@ impl Wirbel {
                     wirbel.swallowed_keys.push(key);
                     FilterResult::Intercept(None)
                 }
+                KeyState::Pressed
+                    if !is_modifier_key(&handle)
+                        && wirbel.focused.as_ref().is_some_and(|window| {
+                            let app_id = crate::handlers::window_names(window).1;
+                            wirbel.config.passes_key(&app_id, modifiers.into(), &handle)
+                        }) =>
+                {
+                    FilterResult::Forward
+                }
                 KeyState::Pressed => {
                     let action = wirbel.config.action_for_key(modifiers.into(), &handle);
                     match action.cloned() {

@@ -132,6 +132,14 @@ pub enum MouseAction {
     Resize,
 }
 
+/// A key that the window of `app_id` keeps although a bind has it: `passkey = APP_ID, MODS, KEY`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassKey {
+    pub app_id: String,
+    pub modifiers: Modifiers,
+    pub key: Keysym,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bind {
     pub modifiers: Modifiers,
@@ -208,6 +216,8 @@ pub struct Config {
     pub binds: Vec<Bind>,
     pub mouse_binds: Vec<MouseBind>,
     pub axis_binds: Vec<AxisBind>,
+    /// Keys that go to certain programs instead of to a bind.
+    pub pass_keys: Vec<PassKey>,
     /// Least time between two runs of an axis bind, in milliseconds.
     pub axis_bind_timeout: i32,
     /// Shell commands to run once when the compositor starts, not on a reload.
@@ -272,6 +282,7 @@ impl Config {
             binds: Vec::new(),
             mouse_binds: Vec::new(),
             axis_binds: Vec::new(),
+            pass_keys: Vec::new(),
             axis_bind_timeout: 0,
             exec_once: Vec::new(),
             plugins: Vec::new(),
@@ -384,6 +395,7 @@ impl Config {
             "bind" => self.binds.push(parse_bind(value)?),
             "mousebind" => self.mouse_binds.push(parse_mouse_bind(value)?),
             "axisbind" => self.axis_binds.push(parse_axis_bind(value)?),
+            "passkey" => self.pass_keys.push(parse_pass_key(value)?),
             "axis_bind_apply_timeout" => self.axis_bind_timeout = parse_size(value)?,
             "exec-once" if value.is_empty() => return Err("exec-once needs a command".into()),
             "exec-once" => self.exec_once.push(value.to_string()),
@@ -429,6 +441,20 @@ impl Config {
         handle: &KeysymHandle<'_>,
     ) -> Option<&Action> {
         self.action_for_syms(modifiers, &handle.modified_syms(), &handle.raw_syms())
+    }
+
+    /// Whether the window of `app_id` keeps this key from the binds (see `PassKey`).
+    pub fn passes_key(&self, app_id: &str, modifiers: Modifiers, handle: &KeysymHandle<'_>) -> bool {
+        self.passes_syms(app_id, modifiers, &handle.modified_syms(), &handle.raw_syms())
+    }
+
+    /// `passes_key` by symbols, as `action_for_syms`.
+    pub fn passes_syms(&self, app_id: &str, modifiers: Modifiers, produced: &[Keysym], raw: &[Keysym]) -> bool {
+        !app_id.is_empty()
+            && self.pass_keys.iter().any(|pass| {
+                pass.app_id.eq_ignore_ascii_case(app_id)
+                    && key_matches(pass.modifiers, pass.key, modifiers, produced, raw)
+            })
     }
 
     /// `action_for_key` for a key that produces `produced` with the active modifiers and `raw`
@@ -631,6 +657,23 @@ fn parse_bind(value: &str) -> Result<Bind, String> {
         modifiers: parse_modifiers(modifiers)?,
         key: parse_key(key)?,
         action: parse_action(action, fields.next().unwrap_or(""))?,
+    })
+}
+
+fn parse_pass_key(value: &str) -> Result<PassKey, String> {
+    let mut fields = value.split(',').map(str::trim);
+    let (Some(app_id), Some(modifiers), Some(key), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err("expected `passkey = APP_ID, MODIFIERS, KEY`".into());
+    };
+    if app_id.is_empty() {
+        return Err("passkey needs an app id".into());
+    }
+    Ok(PassKey {
+        app_id: app_id.to_string(),
+        modifiers: parse_modifiers(modifiers)?,
+        key: parse_key(key)?,
     })
 }
 

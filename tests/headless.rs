@@ -405,6 +405,36 @@ fn a_key_released_after_its_modifier_stays_swallowed() {
 }
 
 #[test]
+fn a_pass_key_goes_to_its_program_and_stays_a_bind_elsewhere() {
+    let compositor = Compositor::start_with(
+        "bind = CTRL, Left, focus_next\nbind = SUPER, Tab, focus_next\npasskey = amboss, CTRL, Left\n",
+    );
+    let mut client = Client::connect(&compositor);
+    let other = client.open_window(RED);
+    let editor = client.open_unmapped_window_with(|toplevel| toplevel.set_app_id("amboss".into()));
+    client.draw(editor, 0x0000_ff00);
+    client.take_input();
+    assert!(client.activated(editor));
+
+    let has_left = |input: &[Input]| {
+        input.iter().any(|i| matches!(i, Input::Key(code, wl_keyboard::KeyState::Pressed) if *code == KEY_LEFT))
+    };
+    compositor.chord(&[KEY_LEFTCTRL], KEY_LEFT);
+    client.sync();
+    assert!(has_left(&client.take_input()), "the editor keeps Ctrl+Left");
+    assert!(client.activated(editor), "and the bind did not run");
+
+    compositor.chord(SUPER, KEY_TAB);
+    client.sync();
+    assert!(client.activated(other));
+    client.take_input();
+    compositor.chord(&[KEY_LEFTCTRL], KEY_LEFT);
+    client.sync();
+    assert!(!has_left(&client.take_input()), "elsewhere the bind takes it");
+    assert!(client.activated(editor));
+}
+
+#[test]
 fn spawn_runs_the_command_of_the_bind() {
     let marker = scratch_path("spawned");
     let compositor = Compositor::start_with(&format!(
