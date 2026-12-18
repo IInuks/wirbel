@@ -206,6 +206,7 @@ mod tests {
             refresh,
             scale: None,
             position: None,
+            mirror: None,
         }
     }
 

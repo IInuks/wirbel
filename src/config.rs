@@ -163,6 +163,9 @@ pub struct MonitorRule {
     pub refresh: Option<f64>,
     pub scale: Option<f64>,
     pub position: Option<(i32, i32)>,
+    /// `mirror:DP-2`: the output shows that one's picture, scaled to fit, and is no screen of its
+    /// own. For a KVM or a capture card nobody looks at directly.
+    pub mirror: Option<String>,
 }
 
 /// Whether X11 programs get a server, and which one.
@@ -652,6 +655,7 @@ fn parse_monitor_rule(value: &str) -> Result<MonitorRule, String> {
         refresh: None,
         scale: None,
         position: None,
+        mirror: None,
     };
     let (mut width, mut height, mut x, mut y) = (None, None, None, None);
     for field in value.split(',').map(str::trim) {
@@ -678,6 +682,8 @@ fn parse_monitor_rule(value: &str) -> Result<MonitorRule, String> {
             "scale" => rule.scale = Some(positive()?),
             "x" => x = Some(int()?),
             "y" => y = Some(int()?),
+            "mirror" if value.is_empty() => return Err("mirror needs an output name".into()),
+            "mirror" => rule.mirror = Some(value.to_string()),
             other => return Err(format!("unknown monitorrule field `{other}`")),
         }
     }
@@ -1007,6 +1013,15 @@ mod tests {
     }
 
     #[test]
+    fn monitor_rule_mirrors_another_output() {
+        let (config, errors) = Config::parse("monitorrule = name:HDMI-A-2,mirror:DP-2");
+        assert!(errors.is_empty(), "{errors:?}");
+        let rule = config.monitor_rule("HDMI-A-2").unwrap();
+        assert_eq!(rule.mirror.as_deref(), Some("DP-2"));
+        assert_eq!(rule.position, None);
+    }
+
+    #[test]
     fn broken_monitor_rules_are_reported() {
         for line in [
             "monitorrule = width:1920,height:1080",
@@ -1017,6 +1032,7 @@ mod tests {
             "monitorrule = name:DP-1,scale:-1",
             "monitorrule = name:DP-1,colour:red",
             "monitorrule = DP-1",
+            "monitorrule = name:HDMI-A-2,mirror:",
         ] {
             let (config, errors) = Config::parse(line);
             assert_eq!(errors.len(), 1, "{line}");

@@ -38,7 +38,10 @@ use smithay::{
         renderer::{
             ImportDma, ImportMemWl,
             damage::Error as DamageError,
-            element::RenderElementStates,
+            element::{
+                RenderElementStates,
+                utils::{Relocate, RelocateRenderElement, RescaleRenderElement},
+            },
             gles::{GlesRenderer, GlesTexture},
             multigpu::{GpuManager, MultiRenderer, gbm::GbmGlesBackend},
         },
@@ -67,7 +70,7 @@ use smithay::{
         },
         wayland_server::backend::GlobalId,
     },
-    utils::{DeviceFd, Monotonic, Time},
+    utils::{DeviceFd, Monotonic, Physical, Point, Time},
     wayland::{
         dmabuf::{DmabufFeedback, DmabufFeedbackBuilder},
         presentation::Refresh,
@@ -109,6 +112,63 @@ struct Surface {
     states: Rc<RenderElementStates>,
     /// Whether a client buffer is on the primary plane instead of a frame of ours.
     scanout: bool,
+    /// The output this one shows, by `monitorrule = ...,mirror:NAME`. Such an output is not in the
+    /// space and has no global: for clients and the pointer it does not exist.
+    mirror: Option<String>,
+    /// A mirror that is a screen of its own for now, because there is no other screen to show
+    /// (the main monitor is off or not yet there). See `Drm::update_mirrors`.
+    standalone: bool,
+}
+
+impl Surface {
+    /// Whether this output is in the space now: no mirror, or a mirror standing in for one.
+    fn is_screen(&self) -> bool {
+        self.mirror.is_none() || self.standalone
+    }
+}
+
+smithay::backend::renderer::element::render_elements! {
+    /// What a frame is made of: the output's own scene, or the scene of the output it mirrors.
+    FrameElement<='a, Renderer<'a>>;
+    Own=OutputElement<Renderer<'a>>,
+    Mirrored=RelocateRenderElement<RescaleRenderElement<OutputElement<Renderer<'a>>>>,
+}
+
+/// The scene of `source`, scaled to fit into `target` and centred, for a mirroring output.
+fn mirrored_elements<'a>(
+    state: &Wirbel,
+    renderer: &mut Renderer<'a>,
+    source: &Output,
+    target: &Output,
+) -> Vec<FrameElement<'a>> {
+    let size = |output: &Output| {
+        output
+            .current_mode()
+            .map(|mode| output.current_transform().transform_size(mode.size))
+    };
+    let (Some(from), Some(to)) = (size(source), size(target)) else {
+        return Vec::new();
+    };
+    if from.w <= 0 || from.h <= 0 {
+        return Vec::new();
+    }
+    let scale = (f64::from(to.w) / f64::from(from.w)).min(f64::from(to.h) / f64::from(from.h));
+    let offset = Point::<i32, Physical>::from((
+        ((f64::from(to.w) - f64::from(from.w) * scale) / 2.0).round() as i32,
+        ((f64::from(to.h) - f64::from(from.h) * scale) / 2.0).round() as i32,
+    ));
+    state
+        .output_elements(renderer, source)
+        .into_iter()
+        .map(|element| {
+            let scaled = RescaleRenderElement::from_element(element, Point::default(), scale);
+            FrameElement::Mirrored(RelocateRenderElement::from_element(
+                scaled,
+                offset,
+                Relocate::Relative,
+            ))
+        })
+        .collect()
 }
 
 /// What clients should allocate: for a surface we draw, and for one that could go to the screen as
@@ -363,6 +423,8 @@ impl Drm {
                 _ => {}
             }
         }
+        // After the whole scan: a screen that comes with the mirror in it needs no stand-in.
+        self.update_mirrors(state);
     }
 
     fn connector_connected(
@@ -503,21 +565,85 @@ impl Drm {
             ?scale,
             "output added"
         );
-        let global = output.create_global::<Wirbel>(&state.display_handle);
+        let mirror = rule.and_then(|rule| rule.mirror);
+        let global = match &mirror {
+            // Not a screen for anyone: no global, not in the space.
+            Some(source) => {
+                tracing::info!(name, source, "output mirrors another one");
+                None
+            }
+            None => Some(output.create_global::<Wirbel>(&state.display_handle)),
+        };
         device.surfaces.insert(
             crtc,
             Surface {
                 output: output.clone(),
-                global: Some(global),
+                global,
                 drm_output,
                 pacing: Pacing::default(),
                 presented: false,
                 feedback,
                 states: Rc::default(),
                 scanout: false,
+                mirror: mirror.clone(),
+                standalone: false,
             },
         );
-        state.add_output(&output);
+        if mirror.is_none() {
+            state.add_output(&output);
+        }
+        state.needs_redraw = true;
+    }
+
+    /// A mirror with no other screen there becomes one itself, so that the KVM still shows a
+    /// desktop while the main monitor is off; once a screen is back it goes back to mirroring.
+    /// That screen is added first, so the workspaces of the stand-in move over to it.
+    fn update_mirrors(&mut self, state: &mut Wirbel) {
+        let screens = self
+            .devices
+            .values()
+            .flat_map(|device| device.surfaces.values())
+            .filter(|surface| surface.mirror.is_none())
+            .count();
+        let mut promoted = false;
+        for device in self.devices.values_mut() {
+            for surface in device.surfaces.values_mut() {
+                if surface.mirror.is_none() {
+                    continue;
+                }
+                let name = surface.output.name();
+                if screens == 0 && !surface.standalone && !promoted {
+                    // Only one stand-in, more screens nobody looks at would only scatter windows.
+                    promoted = true;
+                    tracing::info!(name, "no other screen: the mirror is a screen of its own");
+                    surface.standalone = true;
+                    let occupied = state
+                        .space
+                        .outputs()
+                        .filter_map(|output| state.space.output_geometry(output))
+                        .map(|geometry| (geometry.loc.x, geometry.size.w));
+                    let position = monitor::position_of(None, occupied);
+                    surface
+                        .output
+                        .change_current_state(None, None, None, Some(position.into()));
+                    surface.global = Some(
+                        surface
+                            .output
+                            .create_global::<Wirbel>(&state.display_handle),
+                    );
+                    state.add_output(&surface.output);
+                } else if screens == 0 && surface.standalone {
+                    promoted = true;
+                } else if screens > 0 && surface.standalone {
+                    tracing::info!(name, "a screen is back: the output mirrors again");
+                    surface.standalone = false;
+                    state.remove_output(&surface.output);
+                    if let Some(global) = surface.global.take() {
+                        state.display_handle.remove_global::<Wirbel>(global);
+                    }
+                }
+            }
+        }
         state.needs_redraw = true;
     }
 
@@ -527,7 +653,9 @@ impl Drm {
             return;
         };
         tracing::info!(name = surface.output.name(), "output removed");
-        state.remove_output(&surface.output);
+        if surface.is_screen() {
+            state.remove_output(&surface.output);
+        }
         if let Some(global) = surface.global.take() {
             state.display_handle.remove_global::<Wirbel>(global);
         }
@@ -541,6 +669,7 @@ impl Drm {
         for crtc in crtcs {
             self.connector_disconnected(state, node, crtc);
         }
+        self.update_mirrors(state);
         let Some(device) = self.devices.remove(&node) else {
             return;
         };
@@ -823,14 +952,41 @@ fn render(drm: &Rc<RefCell<Drm>>, state: &mut Wirbel, node: DrmNode, crtc: crtc:
                 Rendered::Fatal
             }
             Ok(mut renderer) => {
-                let elements = state.output_elements(&mut renderer, &output);
+                let mirrored =
+                    surface
+                        .mirror
+                        .as_ref()
+                        .filter(|_| !surface.standalone)
+                        .map(|name| {
+                            // The named output, else any screen: connector names can change between boots.
+                            let source = state
+                                .space
+                                .outputs()
+                                .find(|o| o.name() == *name)
+                                .or_else(|| state.space.outputs().find(|o| **o != output))
+                                .cloned();
+                            source.map_or_else(Vec::new, |source| {
+                                mirrored_elements(state, &mut renderer, &source, &output)
+                            })
+                        });
+                let is_mirror = mirrored.is_some();
+                let elements = mirrored.unwrap_or_else(|| {
+                    state
+                        .output_elements(&mut renderer, &output)
+                        .into_iter()
+                        .map(FrameElement::Own)
+                        .collect()
+                });
                 let color = state.config.background_color;
-                let frame = surface.drm_output.render_frame(
-                    &mut renderer,
-                    &elements,
-                    color,
-                    FrameFlags::DEFAULT,
-                );
+                // A scaled copy never goes onto a plane as it is.
+                let flags = if is_mirror {
+                    FrameFlags::empty()
+                } else {
+                    FrameFlags::DEFAULT
+                };
+                let frame = surface
+                    .drm_output
+                    .render_frame(&mut renderer, &elements, color, flags);
                 match frame {
                     Ok(frame) => {
                         let scanout =
@@ -846,8 +1002,13 @@ fn render(drm: &Rc<RefCell<Drm>>, state: &mut Wirbel, node: DrmNode, crtc: crtc:
                             surface.scanout = scanout;
                             tracing::info!(name = output.name(), scanout, "direct scanout");
                         }
-                        state.update_scanout_outputs(&output, &frame.states);
-                        let mut feedback = state.presentation_feedback(&output, &frame.states);
+                        // No client is on a mirror, its frames tell them nothing.
+                        let mut feedback = if is_mirror {
+                            OutputPresentationFeedback::new(&output)
+                        } else {
+                            state.update_scanout_outputs(&output, &frame.states);
+                            state.presentation_feedback(&output, &frame.states)
+                        };
                         surface.states = Rc::new(frame.states.clone());
                         if frame.is_empty {
                             // Nothing new reached the screen, nor will it.
@@ -884,6 +1045,7 @@ fn render(drm: &Rc<RefCell<Drm>>, state: &mut Wirbel, node: DrmNode, crtc: crtc:
             Rendered::Reset | Rendered::Fatal => surface.pacing.reset(),
         }
         if !matches!(outcome, Rendered::Reset | Rendered::Fatal)
+            && surface.is_screen()
             && let Ok(mut renderer) = this.gpus.single_renderer(&render_gpu)
         {
             this.capturer
