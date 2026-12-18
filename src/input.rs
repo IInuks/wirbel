@@ -285,9 +285,8 @@ impl Wirbel {
             time,
         };
         let location = pointer.current_location();
-        let under = self.pointer_target(location);
-        pointer.relative_motion(self, under, &event);
-        pointer.frame(self);
+        // `move_pointer` sends it along with the new position, in one frame.
+        self.pending_relative = Some(event);
 
         match self.active_constraint() {
             Some(Constraint::Locked) => self.note_activity(),
@@ -312,6 +311,13 @@ impl Wirbel {
                 }
             }
             None => self.on_pointer_motion(location + delta, time),
+        }
+        // The pointer did not move (locked, at the edge of the screen, or a filter took the
+        // position): the relative motion still counts, in a frame of its own.
+        if let Some(event) = self.pending_relative.take() {
+            let under = self.pointer_target(pointer.current_location());
+            pointer.relative_motion(self, under, &event);
+            pointer.frame(self);
         }
     }
 

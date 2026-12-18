@@ -262,6 +262,11 @@ pub struct Wirbel {
     /// The surface `move_pointer` last gave the pointer focus to and the point on it, when no grab
     /// had it: the same again from the same place is nothing new for the client.
     pointer_told: Option<(WlSurface, Point<f64, Logical>)>,
+    /// The relative motion of the mouse move being handled, for `move_pointer` to send in the same
+    /// frame as the new position. Xwayland posts a frame with relative motion alone on a device of
+    /// its own, and Chromium (Steam, Electron) forgets its scroll state on every switch between the
+    /// two, which eats wheel steps while the mouse moves.
+    pub(crate) pending_relative: Option<RelativeMotionEvent>,
     /// Whether the control socket takes `inject` requests, see `crate::inject`.
     pub test_input: bool,
     /// Buttons and lines of the plugins, see `crate::plugin_input`.
@@ -412,6 +417,7 @@ impl Wirbel {
             left_held: false,
             last_absolute: None,
             pointer_told: None,
+            pending_relative: None,
             test_input: false,
             plugin_input: Default::default(),
             ipc,
@@ -1587,12 +1593,15 @@ impl Wirbel {
                 client.is_some() && client == self.xwayland.client
             })
             .cloned();
-        pointer.motion(self, under, &event);
-        // Xwayland makes a pointer entering an X11 window without relative motion in the same
-        // frame into raw motion by the absolute position, which games reading raw motion take
-        // for a move by that much (when coming back to a game that caught the pointer). With a
-        // relative motion of nothing it gives them none.
-        if let Some(focus) = entering {
+        pointer.motion(self, under.clone(), &event);
+        // The mouse move that brought the pointer here, in the same frame (see `pending_relative`).
+        if let Some(relative) = self.pending_relative.take() {
+            pointer.relative_motion(self, under, &relative);
+        } else if let Some(focus) = entering {
+            // Xwayland makes a pointer entering an X11 window without relative motion in the same
+            // frame into raw motion by the absolute position, which games reading raw motion take
+            // for a move by that much (when coming back to a game that caught the pointer). With a
+            // relative motion of nothing it gives them none.
             let still = RelativeMotionEvent {
                 delta: Point::default(),
                 delta_unaccel: Point::default(),
