@@ -30,6 +30,7 @@
 //! either it matches when the text holds it.
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -582,7 +583,42 @@ pub fn wait(
     timeout: Duration,
     tick: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<String, WaitError> {
-    wait_for(Watcher::of(name), condition, timeout, tick)
+    wait_for(&mut Watcher::of(name), condition, timeout, tick)
+}
+
+/// Looks once whether `condition` holds. The watchers of earlier looks are in `known`: they still
+/// have the picture and the text of a window that has not changed since.
+pub fn look(
+    known: &mut HashMap<String, Watcher>,
+    name: &str,
+    condition: &Condition,
+) -> Result<String, WaitError> {
+    let once = &mut || Ok(());
+    if let Some(watcher) = known.remove(name) {
+        let mut watcher = Ok(watcher);
+        let result = wait_for(&mut watcher, condition, Duration::ZERO, once);
+        // Anything else may be the end of that window, and there may be a new one of its name.
+        if matches!(result, Ok(_) | Err(WaitError::Timeout(_))) && !condition.met_when_gone() {
+            if let Ok(watcher) = watcher {
+                keep(known, name, watcher);
+            }
+            return result;
+        }
+    }
+    let mut watcher = Watcher::of(name);
+    let result = wait_for(&mut watcher, condition, Duration::ZERO, once);
+    if let Ok(watcher) = watcher
+        && !matches!(result, Err(WaitError::Failed(_)))
+    {
+        keep(known, name, watcher);
+    }
+    result
+}
+
+fn keep(known: &mut HashMap<String, Watcher>, name: &str, mut watcher: Watcher) {
+    // What is recorded between two looks would be old news at the next.
+    watcher.listener = None;
+    known.insert(name.to_string(), watcher);
 }
 
 /// `wait` for the shadow on a Wayland display.
@@ -592,24 +628,37 @@ pub fn wait_on(
     timeout: Duration,
     tick: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<String, WaitError> {
-    wait_for(Watcher::on(display), condition, timeout, tick)
+    wait_for(&mut Watcher::on(display), condition, timeout, tick)
+}
+
+/// Whether an error says that there is no such window any more, and not that it cannot be asked:
+/// a parked window, one that is still starting, no compositor, no answer.
+fn means_gone(err: &str) -> bool {
+    [
+        "no invisible window",
+        "no wirbel on",
+        "went away",
+        "failed to send",
+    ]
+    .iter()
+    .any(|gone| err.contains(gone))
 }
 
 fn wait_for(
-    watcher: Result<Watcher, String>,
+    watcher: &mut Result<Watcher, String>,
     condition: &Condition,
     timeout: Duration,
     tick: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<String, WaitError> {
     let began = Instant::now();
     // A window that is gone has closed and its program has ended.
-    let gone = |err: String| match condition.met_when_gone() {
+    let gone = |err: String| match condition.met_when_gone() && means_gone(&err) {
         true => Ok(String::new()),
         false => Err(WaitError::Failed(err)),
     };
-    let mut watcher = match watcher {
+    let watcher = match watcher {
         Ok(watcher) => watcher,
-        Err(err) => return gone(err),
+        Err(err) => return gone(err.clone()),
     };
     let status = match watcher.status() {
         Ok(status) => status,
@@ -632,7 +681,7 @@ fn wait_for(
     }
     let mut status = status;
     loop {
-        match check(condition, &mut watcher, &status, &start) {
+        match check(condition, watcher, &status, &start) {
             Ok(Some(answer)) => return Ok(answer),
             Ok(None) => {}
             Err(err) => return Err(WaitError::Failed(err)),

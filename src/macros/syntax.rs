@@ -117,7 +117,14 @@ fn is_name(text: &str) -> bool {
         && chars.all(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// A line without its comment: a `#` at the start or after a space, outside of quotes.
+/// Whether `text` begins with a colour, `#RRGGBB`, as `wait NAME pixel` takes it.
+fn is_color(text: &str) -> bool {
+    let word = text.split(char::is_whitespace).next().unwrap_or_default();
+    word.len() == 7 && word[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// A line without its comment: a `#` at the start or after a space, outside of quotes and no
+/// colour.
 fn strip_comment(line: &str) -> &str {
     let mut quote = None;
     let mut before = ' ';
@@ -129,7 +136,12 @@ fn strip_comment(line: &str) -> &str {
             Some(q) if c == q => quote = None,
             Some(_) => {}
             None if c == '"' || c == '\'' => quote = Some(c),
-            None if c == '#' && before.is_whitespace() => return &line[..at],
+            None if c == '#'
+                && before.is_whitespace()
+                && (line[..at].trim().is_empty() || !is_color(&line[at..])) =>
+            {
+                return &line[..at];
+            }
             None => {}
         }
         before = c;
@@ -1024,5 +1036,15 @@ mod tests {
         assert_eq!(error("break now").line, 1);
         assert_eq!(error("try\nprint a").line, 1);
         assert_eq!(error("wait").line, 1);
+    }
+
+    #[test]
+    fn a_colour_is_no_comment() {
+        assert_eq!(
+            strip_comment("wait b pixel 1 2 #ff0000 5 # red"),
+            "wait b pixel 1 2 #ff0000 5 "
+        );
+        assert_eq!(strip_comment("key b ENTER #send it"), "key b ENTER ");
+        assert_eq!(strip_comment("#decade of comments"), "");
     }
 }

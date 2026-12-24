@@ -14,9 +14,12 @@
 //! `shadow shot` and `shadow clip` are in `super::shot` and `super::clip`.
 
 use std::{
-    env,
+    env, fs,
     io::Write,
-    process::Child,
+    os::fd::AsFd,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -53,6 +56,66 @@ pub struct Shadow {
     pub last_damage: Option<Instant>,
     /// How often the clipboard got a new content.
     pub clipboard: u64,
+}
+
+/// Restricts libglvnd to the drivers it is given, see [`limit_drivers`].
+pub const EGL_VENDORS: &str = "__EGL_VENDOR_LIBRARY_FILENAMES";
+static DRIVERS_LIMITED: AtomicBool = AtomicBool::new(false);
+
+/// libglvnd loads the EGL driver of every vendor before it asks which one the card belongs to.
+/// With the one of NVIDIA installed that costs a shadow on another card about 30 MB and a good
+/// part of its start. So a shadow whose card is not driven by `nvidia` loads Mesa only. Its
+/// programs get their environment back, see [`restore_drivers`].
+///
+/// To be called before there are other threads, because it changes the environment.
+pub fn limit_drivers() {
+    if env::var_os(EGL_VENDORS).is_some() || env::var_os("__EGL_VENDOR_LIBRARY_DIRS").is_some() {
+        return;
+    }
+    let Some(gpu) = env::var(GPU_ENV).ok().filter(|gpu| !gpu.is_empty()) else {
+        return;
+    };
+    let Some(card) = Path::new(&gpu).file_name() else {
+        return;
+    };
+    let driver = Path::new("/sys/class/drm").join(card).join("device/driver");
+    let Ok(driver) = fs::read_link(driver) else {
+        return;
+    };
+    if driver.file_name().is_none_or(|name| name == "nvidia") {
+        return;
+    }
+    let places = ["/etc/glvnd/egl_vendor.d", "/usr/share/glvnd/egl_vendor.d"];
+    let Some(mesa) = places
+        .iter()
+        .find_map(|place| mesa_vendor(Path::new(place)))
+    else {
+        return;
+    };
+    // SAFETY: the caller sees to it that no other thread reads the environment.
+    unsafe { env::set_var(EGL_VENDORS, mesa) };
+    DRIVERS_LIMITED.store(true, Ordering::Relaxed);
+}
+
+/// The file in `place` that tells libglvnd about Mesa.
+fn mesa_vendor(place: &Path) -> Option<PathBuf> {
+    let files = fs::read_dir(place).ok()?.flatten();
+    let mut files: Vec<PathBuf> = files
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with("mesa.json"))
+        })
+        .collect();
+    files.sort();
+    files.into_iter().next()
+}
+
+/// Takes the limit of [`limit_drivers`] out of the environment of a program.
+pub fn restore_drivers(child: &mut Command) {
+    if DRIVERS_LIMITED.load(Ordering::Relaxed) {
+        child.env_remove(EGL_VENDORS);
+    }
 }
 
 /// The configuration of a shadow.
@@ -110,6 +173,11 @@ pub fn start(
     let mut children = Vec::new();
     for command in commands {
         let mut child = state.client_command(command);
+        // Our stdout is the line to the desktop, which takes the shadow for alive until everybody
+        // closed it, also what a program leaves behind in the background. The log is as good.
+        if let Ok(log) = std::io::stderr().as_fd().try_clone_to_owned() {
+            child.stdout(log);
+        }
         // Toolkits build their accessibility tree only when told that someone listens.
         child
             .env("GNOME_ACCESSIBILITY", "1")
@@ -327,6 +395,17 @@ mod tests {
         assert!(config.exec_once.is_empty());
         assert_eq!(config.border_width, 0);
         assert_eq!((config.gaps.outer, config.gaps.inner), (0, 0));
+    }
+
+    #[test]
+    fn mesa_is_found_among_the_vendors() {
+        let place = env::temp_dir().join(format!("wirbel-vendors-{}", std::process::id()));
+        fs::create_dir_all(&place).unwrap();
+        fs::write(place.join("10_nvidia.json"), "").unwrap();
+        assert_eq!(mesa_vendor(&place), None);
+        fs::write(place.join("50_mesa.json"), "").unwrap();
+        assert_eq!(mesa_vendor(&place), Some(place.join("50_mesa.json")));
+        fs::remove_dir_all(&place).unwrap();
     }
 
     #[test]

@@ -237,6 +237,11 @@ pub fn group_left(group: libc::pid_t) {
     }
 }
 
+/// Whether the group is one of ours that still had members when its first process ended.
+pub fn is_ours(group: libc::pid_t) -> bool {
+    leftovers().groups.contains(&group)
+}
+
 fn end_groups(leftovers: &mut Leftovers) {
     for group in leftovers.groups.drain(..) {
         // Safety: the group is ours, see `group_left`.

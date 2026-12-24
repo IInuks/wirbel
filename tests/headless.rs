@@ -417,7 +417,9 @@ fn a_pass_key_goes_to_its_program_and_stays_a_bind_elsewhere() {
     assert!(client.activated(editor));
 
     let has_left = |input: &[Input]| {
-        input.iter().any(|i| matches!(i, Input::Key(code, wl_keyboard::KeyState::Pressed) if *code == KEY_LEFT))
+        input.iter().any(
+            |i| matches!(i, Input::Key(code, wl_keyboard::KeyState::Pressed) if *code == KEY_LEFT),
+        )
     };
     compositor.chord(&[KEY_LEFTCTRL], KEY_LEFT);
     client.sync();
@@ -430,7 +432,10 @@ fn a_pass_key_goes_to_its_program_and_stays_a_bind_elsewhere() {
     client.take_input();
     compositor.chord(&[KEY_LEFTCTRL], KEY_LEFT);
     client.sync();
-    assert!(!has_left(&client.take_input()), "elsewhere the bind takes it");
+    assert!(
+        !has_left(&client.take_input()),
+        "elsewhere the bind takes it"
+    );
     assert!(client.activated(editor));
 }
 
@@ -6546,4 +6551,101 @@ fn an_overlay_is_drawn_in_front_of_the_scene_which_stays() {
         assert!(state.overlay.is_none());
         assert_eq!(state.retired_overrides.len(), 1);
     });
+}
+
+#[test]
+fn a_floating_window_comes_back_from_fullscreen_at_its_size() {
+    for key in [KEY_F, KEY_A] {
+        let (compositor, mut client, _, dialog) = floating_dialog();
+        let before = compositor.focused_rect().unwrap();
+        compositor.chord(ALT, key);
+        client.sync();
+        client.draw(dialog, GREEN);
+        client.sync();
+        assert_ne!(compositor.focused_rect(), Some(before));
+        compositor.chord(ALT, key);
+        client.sync();
+        client.draw(dialog, GREEN);
+        client.sync();
+        assert_eq!(compositor.focused_rect(), Some(before));
+    }
+}
+
+#[test]
+fn maximizing_leaves_a_fullscreen_window_alone() {
+    let (_compositor, mut client, a, _) = two_windows();
+    client.toplevel(a).set_fullscreen(None);
+    client.sync();
+    for request in [XdgToplevel::set_maximized, XdgToplevel::unset_maximized] {
+        let before = client.state.windows[a].configures;
+        request(&client.toplevel(a));
+        client.sync();
+        assert!(client.has_state(a, xdg_toplevel::State::Fullscreen));
+        assert_eq!(client.size(a), (WIDTH, HEIGHT));
+        assert!(client.state.windows[a].configures > before, "no answer");
+    }
+}
+
+#[test]
+fn a_window_moves_from_its_own_output_wherever_the_pointer_is() {
+    let (compositor, _second) = two_outputs();
+    let mut client = Client::connect(&compositor);
+    let a = client.open_window(RED);
+    compositor.pointer_at(1500.0, 300.0);
+    assert!(client.activated(a));
+    compositor.chord(SUPER_SHIFT, KEY_2);
+    client.sync();
+    let shown = compositor.with(|state| (state.monitors[0].active, state.monitors[1].active));
+    assert_eq!(shown, (1, 0), "the output of the window follows it");
+    assert!(client.activated(a));
+    assert!(compositor.focused_rect().is_some());
+
+    // The same for a move to the output the pointer is on already.
+    compositor.pointer_at(1500.0, 300.0);
+    compositor.chord(&[KEY_LEFTMETA, KEY_LEFTALT], KEY_RIGHT);
+    client.sync();
+    assert_eq!(
+        compositor.focused_rect(),
+        Some(Rect::new(1014, 14, 972, 572))
+    );
+}
+
+#[test]
+fn floating_windows_follow_to_an_output_that_comes_elsewhere() {
+    let (compositor, mut client, _, _) = floating_dialog();
+    let output = compositor.with(|state| state.monitors[0].output.clone());
+    compositor.with(move |state| state.remove_output(&output));
+    compositor.add_output("new", (5000, 0));
+    client.sync();
+    let inside = compositor.with(|state| {
+        let area = state.monitor_area(0).unwrap();
+        let entry = &state.monitors[0].workspace().floating[0];
+        area.contains(f64::from(entry.rect.x), f64::from(entry.rect.y))
+    });
+    assert!(inside);
+}
+
+#[test]
+fn a_line_costs_only_what_can_be_seen_of_it() {
+    let (compositor, _client, _, _) = two_windows();
+    let mut plugin = compositor.raw_ipc();
+    let start = Instant::now();
+    assert_eq!(
+        plugin.request("line -1000000000 300 1000000000 300 6 0x00ffff"),
+        "ok"
+    );
+    assert_eq!(
+        plugin.request("line 2000000000 0 2000000001 9 2 0x00ffff"),
+        "ok"
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(compositor.screenshot().at(250, 300), 0x00_ffff);
+}
+
+#[test]
+fn a_zero_byte_in_a_key_name_is_an_error() {
+    let compositor = Compositor::start();
+    let mut ipc = compositor.raw_ipc();
+    assert!(ipc.request("inject tap ab\0c").starts_with("error"));
+    assert!(wirbel::config::parse_key("a\0b").is_err());
 }

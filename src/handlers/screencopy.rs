@@ -6,7 +6,8 @@
 //! A capture never looks at what went to the screen. A client on the primary plane is not in any
 //! frame of ours, the hardware cursor neither, and on another GPU the frame is out of reach. So
 //! `Capturer` draws the scene once more into a texture of its own, which also answers whether a
-//! client wants the cursor. The texture lives on, and a damage tracker draws only what changed.
+//! client wants the cursor. The texture lives on while someone captures, and a damage tracker draws
+//! only what changed.
 //!
 //! Requests wait in `ScreencopyState` until the backend draws the output and calls
 //! `Capturer::run` with its renderer. Plain `copy` asks for a frame, `copy_with_damage` and the
@@ -20,7 +21,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use smithay::{
@@ -34,6 +35,7 @@ use smithay::{
     },
     output::{Output, WeakOutput},
     reexports::{
+        calloop::timer::{TimeoutAction, Timer},
         wayland_protocols_wlr::screencopy::v1::server::{
             zwlr_screencopy_frame_v1::{self, Flags, ZwlrScreencopyFrameV1},
             zwlr_screencopy_manager_v1::{self, ZwlrScreencopyManagerV1},
@@ -65,6 +67,8 @@ const VERSION: u32 = 3;
 /// Read back as ARGB, the alpha of the screen means nothing.
 const SHM_FORMAT: wl_shm::Format = wl_shm::Format::Xrgb8888;
 const BYTES_PER_PIXEL: i32 = 4;
+/// How long the picture of an output stays after the last capture.
+const KEEP_CANVAS: Duration = Duration::from_secs(5);
 
 /// The frames a client has seen, per output and cursor, for `copy_with_damage`.
 type Seen = Arc<Mutex<HashMap<(String, bool), u64>>>;
@@ -151,6 +155,8 @@ pub struct ScreencopyState {
     sessions: Vec<Session>,
     copy_capture: ImageCopyCaptureState,
     output_source: OutputCaptureSourceState,
+    /// Whether a timer runs that looks after pictures nobody needs any more.
+    tidying: bool,
 }
 
 impl ScreencopyState {
@@ -161,6 +167,7 @@ impl ScreencopyState {
             sessions: Vec::new(),
             copy_capture: ImageCopyCaptureState::new::<Wirbel>(display),
             output_source: OutputCaptureSourceState::new::<Wirbel>(display),
+            tidying: false,
         }
     }
 
@@ -448,6 +455,7 @@ struct Target<T> {
     /// Counts the frames with a change in them.
     generation: u64,
     canvas: Option<Canvas<T>>,
+    used: Instant,
 }
 
 struct Canvas<T> {
@@ -484,10 +492,26 @@ impl<T> Capturer<T> {
                 cursor,
                 generation: 0,
                 canvas: None,
+                used: Instant::now(),
             });
             self.targets.len() - 1
         });
+        self.targets[index].used = Instant::now();
         &mut self.targets[index]
+    }
+
+    /// Frees the pictures nobody asked for in a while, each as large as its output.
+    fn forget_unused(&mut self) -> bool {
+        let mut freed = false;
+        for target in &mut self.targets {
+            if target.canvas.is_some() && target.used.elapsed() >= KEEP_CANVAS {
+                target.canvas = None;
+                // The next one draws everything anew, and whoever comes back gets it.
+                target.generation += 1;
+                freed = true;
+            }
+        }
+        freed
     }
 
     /// Answers what waits for `output`, as far as it can be answered now, from the scene.
@@ -527,6 +551,15 @@ impl<T> Capturer<T> {
             }
             let waiting = self.capture(state, renderer, output, cursor, due, &elements);
             state.screencopy.queue.extend(waiting);
+        }
+        // Dropped textures wait for the next frame that draws something, unless told so.
+        if self.forget_unused()
+            && let Err(err) = renderer.cleanup_texture_cache()
+        {
+            tracing::debug!(?err, "failed to free the textures of screen captures");
+        }
+        if self.targets.iter().any(|target| target.canvas.is_some()) {
+            tidy_later(state);
         }
     }
 
@@ -631,6 +664,21 @@ impl<T> Capturer<T> {
         }
         waiting
     }
+}
+
+/// Only the renderer can free a picture, and nothing draws while the screen stands still. So a
+/// frame is asked for once the pictures are old enough.
+fn tidy_later(state: &mut Wirbel) {
+    if state.screencopy.tidying {
+        return;
+    }
+    let timer = Timer::from_duration(KEEP_CANVAS + Duration::from_millis(500));
+    let inserted = state.loop_handle.insert_source(timer, |_, _, state| {
+        state.screencopy.tidying = false;
+        state.needs_redraw = true;
+        TimeoutAction::Drop
+    });
+    state.screencopy.tidying = inserted.is_ok();
 }
 
 /// Reads `framebuffer` back, the part this capture is about. BGRA is an extension of GLES that

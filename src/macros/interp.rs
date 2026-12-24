@@ -356,12 +356,13 @@ impl<'a> Interp<'a> {
         let mut failure = None;
         let in_handler = self.in_handler;
         let mut last = Instant::now();
+        // The limit is for the whole wait, whatever the handlers take of it.
+        let began = Instant::now();
         let result = loop {
             let mut tick = |host: &mut dyn Host| -> Result<(), String> {
                 if in_handler || last.elapsed() < HANDLER_PERIOD {
                     return Ok(());
                 }
-                last = Instant::now();
                 for (index, handler) in handlers.iter_mut().enumerate() {
                     let met = host
                         .wait(
@@ -378,14 +379,16 @@ impl<'a> Interp<'a> {
                         handler.armed = true;
                     }
                 }
+                // After the looks, which may take longer than the rest between them.
+                last = Instant::now();
                 // Leave the wait to run what fired; it begins again after.
                 match fired.is_empty() {
                     true => Ok(()),
                     false => Err(String::new()),
                 }
             };
-            let began = Instant::now();
-            let result = self.host.wait(name, condition, timeout, &mut tick);
+            let left = timeout.saturating_sub(began.elapsed());
+            let result = self.host.wait(name, condition, left, &mut tick);
             if fired.is_empty() {
                 break result;
             }
@@ -404,8 +407,6 @@ impl<'a> Interp<'a> {
             if failure.is_some() {
                 break Ok(String::new());
             }
-            // What the handler took is taken from the wait, too: the limit is for the whole.
-            let _ = began;
         };
         self.handlers = handlers;
         if let Some(err) = failure {
@@ -425,7 +426,7 @@ impl<'a> Interp<'a> {
         self.locals = locals;
         self.in_handler = false;
         self.file = outer;
-        flow.map(drop)
+        no_exit(flow?).map(drop)
     }
 
     /// Looks whether a handler is due, outside of waits.
@@ -672,7 +673,7 @@ impl<'a> Interp<'a> {
         let flow = self.block(&steps);
         self.using.pop();
         self.file = outer;
-        flow.map(drop)
+        no_exit(flow?).map(drop)
     }
 
     fn eval(&mut self, expr: &Expr, line: usize) -> Res<Value> {
@@ -775,17 +776,8 @@ impl<'a> Interp<'a> {
         let flow = self.block(&function.body);
         self.file = outer;
         self.locals.pop();
-        Ok(match flow? {
+        Ok(match no_exit(flow?)? {
             Flow::Return(value) => value,
-            Flow::Exit(code) => {
-                // Out of every caller: as an error that `run` turns back into the exit.
-                return Err(Error {
-                    file: EXIT.into(),
-                    line: code as usize,
-                    message: String::new(),
-                    timeout: false,
-                });
-            }
             _ => Value::Nil,
         })
     }
@@ -793,6 +785,19 @@ impl<'a> Interp<'a> {
 
 /// Marks the error that carries an `exit` out of a function.
 pub const EXIT: &str = "\u{0}exit";
+
+/// An `exit` leaves every caller: as an error that `run` turns back into the exit.
+fn no_exit(flow: Flow) -> Res<Flow> {
+    match flow {
+        Flow::Exit(code) => Err(Error {
+            file: EXIT.into(),
+            line: code as usize,
+            message: String::new(),
+            timeout: false,
+        }),
+        flow => Ok(flow),
+    }
+}
 
 fn compare(left: &Value, right: &Value) -> std::cmp::Ordering {
     match (left.number(), right.number()) {
@@ -1244,6 +1249,15 @@ mod tests {
         let out = printed("try\nwait b1 ready timeout 10ms\nelse\nprint $error\nend");
         assert_eq!(out, ["timeout: nothing"]);
         assert_eq!(failure("wait b1 dance").line, 1);
+    }
+
+    #[test]
+    fn exit_ends_everything_from_a_handler_and_a_used_file() {
+        let mut fake = Fake::default();
+        fake.waits.insert(("b".into(), "title".into()), 0);
+        let source = "on b title \"*x*\" do\nexit 5\nend\nsleep 1s\nprint after";
+        assert_eq!(run_in(&mut fake, source, &[]), Ok(Outcome::Exit(5)));
+        assert!(fake.printed.is_empty());
     }
 
     #[test]

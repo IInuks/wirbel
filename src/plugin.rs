@@ -596,7 +596,8 @@ impl Wirbel {
                 && wanted
                     .iter()
                     .any(|(location, _)| *location == plugin.location);
-            if alive && !keep {
+            // One that ended may have left something running in its group.
+            if !keep && (alive || safety::is_ours(plugin.group)) {
                 tracing::info!(plugin = plugin.label, "stopping plugin");
                 // Safety: the group is ours, the reaper forgets it once it is empty.
                 unsafe { libc::kill(-plugin.group, libc::SIGTERM) };

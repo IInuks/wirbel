@@ -802,3 +802,84 @@ fn a_parked_window_borrows_the_keyboard_and_the_pointer_when_allowed() {
     stays.sync();
     assert_eq!(keys(&stays.take_input()), [32]);
 }
+
+#[test]
+fn a_shadow_ends_although_its_program_left_something_running() {
+    let desk = Desk::start("left");
+    let start = Instant::now();
+    assert_eq!(desk.open(Some("bg"), "sleep 60 &"), "ok bg");
+    let group = desk.group("bg");
+    desk.wait_gone("bg");
+    assert!(start.elapsed() < Duration::from_secs(15));
+    let start = Instant::now();
+    while group_alive(group) {
+        assert!(start.elapsed() < PATIENCE, "the rest of the group stays");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The command lines of the processes in a group.
+fn commands_of(group: libc::pid_t) -> Vec<String> {
+    let mut commands = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let read = |file| std::fs::read(entry.path().join(file)).ok();
+        let Some(stat) = read("stat").map(|stat| String::from_utf8_lossy(&stat).into_owned())
+        else {
+            continue;
+        };
+        // After the name in brackets: state, parent, group.
+        let member = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_ascii_whitespace().nth(2)?.parse().ok())
+            == Some(group);
+        if member && let Some(line) = read("cmdline") {
+            commands.push(String::from_utf8_lossy(&line).replace('\0', " "));
+        }
+    }
+    commands
+}
+
+#[test]
+fn the_x_server_of_a_shadow_starts_with_the_first_program_that_needs_it() {
+    use x11rb::{connection::Connection as _, protocol::xproto::ConnectionExt as _};
+    let desk = Desk::start("lazy-x");
+    let file = scratch_path("lazy-x-display");
+    let command = format!("echo \"$DISPLAY\" > {}; sleep 60", file.display());
+    assert_eq!(desk.open(Some("x"), &command), "ok x");
+    let mut name = String::new();
+    wait_for(|| {
+        name = std::fs::read_to_string(&file).unwrap_or_default();
+        name.ends_with('\n')
+    });
+    let _ = std::fs::remove_file(&file);
+    let name = name.trim();
+    if name.is_empty() {
+        return; // no Xwayland on this machine
+    }
+    let servers = |group| {
+        let commands = commands_of(group).into_iter();
+        commands
+            .filter(|command| command.contains("-rootless") && !command.contains("--wait-for-x11"))
+            .count()
+    };
+    let group = desk.group("x");
+    assert_eq!(servers(group), 0, "{:?}", commands_of(group));
+
+    // Copied before there is an X server.
+    let text = scratch_path("lazy-x-text");
+    std::fs::write(&text, "from before").unwrap();
+    let request = format!("shadow clip set\t{}", text.display());
+    let answer = ask_display(&desk.display("x"), &request).unwrap();
+    let _ = std::fs::remove_file(&text);
+    assert!(answer.starts_with("ok"), "{answer}");
+
+    let (connection, _) = x11rb::connect(Some(name)).unwrap();
+    assert_eq!(servers(group), 1);
+    let atom = connection.intern_atom(false, b"CLIPBOARD").unwrap();
+    let atom = atom.reply().unwrap().atom;
+    wait_for(|| {
+        let owner = connection.get_selection_owner(atom).unwrap();
+        connection.flush().unwrap();
+        owner.reply().unwrap().owner != x11rb::NONE
+    });
+}

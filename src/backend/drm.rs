@@ -238,6 +238,22 @@ fn identity(node: &DrmNode, name: &str) -> monitor::Identity {
     monitor::Identity::from_edid(&edid)
 }
 
+/// Takes the global of an output back. A client that is just about to bind it would be ended for
+/// using one that does not exist, Xwayland with all its windows, so it goes for good only later.
+fn retire_global(state: &Wirbel, global: GlobalId) {
+    state
+        .display_handle
+        .disable_global::<Wirbel>(global.clone());
+    let timer = Timer::from_duration(Duration::from_secs(10));
+    let inserted = state.loop_handle.insert_source(timer, move |_, _, state| {
+        state.display_handle.remove_global::<Wirbel>(global.clone());
+        TimeoutAction::Drop
+    });
+    if let Err(err) = inserted {
+        tracing::debug!(%err, "the global of an output stays, disabled");
+    }
+}
+
 /// Puts together the feedback of an output of the card `node`. Formats for the scanout tranche have
 /// to work for us too, in case a buffer does not make it to a plane after all.
 fn output_feedback(
@@ -438,6 +454,14 @@ impl Drm {
         let Some(render_gpu) = self.render_gpu else {
             return;
         };
+        // A mirror that stands in for a screen goes once this one is there, see `update_mirrors`.
+        let stand_ins: Vec<Output> = self
+            .devices
+            .values()
+            .flat_map(|device| device.surfaces.values())
+            .filter(|surface| surface.standalone)
+            .map(|surface| surface.output.clone())
+            .collect();
         let Some(device) = self.devices.get_mut(&node) else {
             return;
         };
@@ -499,6 +523,7 @@ impl Drm {
         let occupied = state
             .space
             .outputs()
+            .filter(|output| !stand_ins.contains(output))
             .filter_map(|output| state.space.output_geometry(output))
             .map(|geometry| (geometry.loc.x, geometry.size.w));
         let position = monitor::position_of(rule.as_ref(), occupied);
@@ -639,7 +664,7 @@ impl Drm {
                     surface.standalone = false;
                     state.remove_output(&surface.output);
                     if let Some(global) = surface.global.take() {
-                        state.display_handle.remove_global::<Wirbel>(global);
+                        retire_global(state, global);
                     }
                 }
             }
@@ -657,7 +682,7 @@ impl Drm {
             state.remove_output(&surface.output);
         }
         if let Some(global) = surface.global.take() {
-            state.display_handle.remove_global::<Wirbel>(global);
+            retire_global(state, global);
         }
     }
 

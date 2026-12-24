@@ -2,8 +2,9 @@
 //! all others, `retile` tells them where they are. Menus and tooltips (override redirect) place
 //! themselves and stay out of the tree, in `overrides`.
 //!
-//! Xwayland starts with the compositor. Its display number is known before that, the socket exists
-//! and clients wait on it, so `-c` commands do not have to wait for anything.
+//! The display of Xwayland exists from the start of the compositor, the server itself only once an
+//! X11 program connects (see `crate::xwayland`). Until it is up, clients wait on the socket, so
+//! `-c` commands do not have to wait for anything.
 
 use std::{
     borrow::Cow,
@@ -102,7 +103,19 @@ impl Wirbel {
             tracing::warn!("no working Xwayland found: no X11 programs");
             return;
         };
-        tracing::info!(command = ?binary.0, "starting Xwayland");
+        let waiting = self
+            .xwayland
+            .waiter
+            .as_deref()
+            .and_then(|waiter| binary.behind(waiter));
+        self.xwayland.waiting = waiting.is_some();
+        match waiting {
+            Some(_) => {
+                tracing::info!(command = ?binary.0, "Xwayland starts with the first X11 program")
+            }
+            None => tracing::info!(command = ?binary.0, "starting Xwayland"),
+        }
+        let binary = waiting.unwrap_or(binary);
         if let Err(err) = self.spawn_xwayland(&binary) {
             tracing::error!(%err, "failed to start Xwayland");
         }
@@ -148,6 +161,10 @@ impl Wirbel {
                         Some(Ok(Some(socket))) => state.xwayland_ready(socket, client.clone()),
                         _ => {
                             tracing::error!("Xwayland died while starting");
+                            // In case it was the waiter that failed, the next one goes without.
+                            if state.xwayland.waiting {
+                                state.xwayland.waiter = None;
+                            }
                             state.xwayland_gone();
                         }
                     }
@@ -177,6 +194,18 @@ impl Wirbel {
         let (pixels, size, hotspot) = cursors.default_pixels();
         if let Err(err) = wm.set_cursor(&pixels, size.into(), hotspot.into()) {
             tracing::warn!(%err, "failed to set the X11 cursor");
+        }
+        // What was copied before there was a server: it only hears of changes from now on.
+        let held = [
+            (SelectionTarget::Clipboard, &self.xwayland.clipboard),
+            (SelectionTarget::Primary, &self.xwayland.primary),
+        ];
+        for (target, types) in held {
+            if let Some(types) = types
+                && let Err(err) = wm.new_selection(target, Some(types.clone()))
+            {
+                tracing::warn!(?err, ?target, "failed to offer the selection to X11");
+            }
         }
         tracing::info!(display = ?self.xwayland.display, "Xwayland is ready");
         self.xwm = Some(wm);
@@ -446,11 +475,14 @@ impl XwmHandler for Wirbel {
     }
 
     fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        // It is the X server's own from now on, nothing to offer to the next one.
         match selection {
             SelectionTarget::Clipboard => {
+                self.xwayland.clipboard = None;
                 set_data_device_selection(&self.display_handle, &self.seat, mime_types, None);
             }
             SelectionTarget::Primary => {
+                self.xwayland.primary = None;
                 set_primary_selection(&self.display_handle, &self.seat, mime_types, None);
             }
         }

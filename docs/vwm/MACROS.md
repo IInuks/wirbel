@@ -1,7 +1,8 @@
 # Macros
 
 A macro is a text file of steps that drive invisible windows. One step per line, `#` starts a
-comment. Run one with `wirbel macro run FILE [NAME=VALUE]...`, check one without running it with
+comment (a colour such as `#ff0000` does not; quote anything else that begins with `#`, such as the
+selector `"#main"`). Run one with `wirbel macro run FILE [NAME=VALUE]...`, check one without running it with
 `wirbel macro check FILE`. Files in `~/.config/wirbel/macros` can be named without folder and
 without `.wm`; `wirbel macro list` shows them. To run one from a key, bind
 `spawn, wirbel macro run NAME`.

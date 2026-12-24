@@ -443,7 +443,8 @@ pub fn run(name: &str, record: Option<&Path>) -> Result<(), String> {
     let (wake_read, wake_write) = pipe()?;
     let thread_display = display.clone();
     std::thread::spawn(move || {
-        let why = pictures(&thread_display, &sender, &wake_write)
+        let why = Scratch::new("view.rgba")
+            .and_then(|scratch| pictures(&thread_display, &scratch, &sender, &wake_write))
             .err()
             .unwrap_or_else(|| "the invisible window ended".into());
         let _ = sender.send(News::Gone(why));
@@ -540,9 +541,13 @@ fn event_loop(
 }
 
 /// The picture thread: a new picture whenever the shadow drew something new.
-fn pictures(display: &str, sender: &Sender<News>, wake_write: &OwnedFd) -> Result<(), String> {
+fn pictures(
+    display: &str,
+    scratch: &Scratch,
+    sender: &Sender<News>,
+    wake_write: &OwnedFd,
+) -> Result<(), String> {
     let mut session = Session::on(display)?;
-    let scratch = Scratch::new("view.rgba")?;
     let mut last = None;
     let mut title = None;
     loop {
@@ -557,6 +562,8 @@ fn pictures(display: &str, sender: &Sender<News>, wake_write: &OwnedFd) -> Resul
                 size.ok_or_else(|| format!("unexpected answer `{answer}`"))?;
             let rgba = std::fs::read(scratch.file())
                 .map_err(|err| format!("the picture of the window: {err}"))?;
+            // It lies in memory, and a viewer that is killed cannot tidy up any more.
+            let _ = std::fs::remove_file(scratch.file());
             if rgba.len() == width * height * 4 {
                 if sender
                     .send(News::Picture {

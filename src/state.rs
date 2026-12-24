@@ -551,6 +551,7 @@ impl Wirbel {
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .env_remove(safety::SESSION_ENV)
             .stdin(Stdio::null());
+        crate::vwm::shadow::restore_drivers(&mut child);
         // So that `wirbel plug` in a terminal edits the config this compositor reads.
         if let Some(config) = &self.config_path {
             child.env("WIRBEL_CONFIG", config);
@@ -631,10 +632,11 @@ impl Wirbel {
     /// went away takes over its windows.
     pub fn add_output(&mut self, output: &Output) {
         self.space.map_output(output, output.current_location());
-        match self.monitors.iter_mut().find(|monitor| !monitor.connected) {
-            Some(monitor) => {
-                monitor.output = output.clone();
-                monitor.connected = true;
+        match self.monitors.iter().position(|monitor| !monitor.connected) {
+            Some(index) => {
+                self.monitors[index].output = output.clone();
+                self.monitors[index].connected = true;
+                self.clamp_floating(index);
             }
             None => self.monitors.push(Monitor::new(output.clone())),
         }
@@ -720,17 +722,23 @@ impl Wirbel {
         self.screencopy.output_changed(output);
         layer_map_for_output(output).arrange();
         self.lock_configure_output(output);
-        if let Some(index) = self.monitor_of_output(output)
-            && let Some(area) = self.monitor_area(index)
-        {
-            for workspace in &mut self.monitors[index].workspaces {
-                for entry in &mut workspace.floating {
-                    entry.rect = entry.rect.clamped_into(area);
-                    entry.anchor = (None, None);
-                }
-            }
+        if let Some(index) = self.monitor_of_output(output) {
+            self.clamp_floating(index);
         }
         self.retile();
+    }
+
+    /// Brings the floating windows of a monitor back into its area, after that changed.
+    fn clamp_floating(&mut self, index: usize) {
+        let Some(area) = self.monitor_area(index) else {
+            return;
+        };
+        for workspace in &mut self.monitors[index].workspaces {
+            for entry in &mut workspace.floating {
+                entry.rect = entry.rect.clamped_into(area);
+                entry.anchor = (None, None);
+            }
+        }
     }
 
     pub fn monitor_of_output(&self, output: &Output) -> Option<usize> {
@@ -902,6 +910,10 @@ impl Wirbel {
 
     /// Follows the size a floating window gave itself, and places it once it has one.
     pub fn floating_commit(&mut self, window: &Window) {
+        // While it covers its workspace, its size is not the one to come back to.
+        if self.full_kind(window).is_some() {
+            return;
+        }
         let (Some((m, w)), geometry) = (self.locate(window), window.geometry().size) else {
             return;
         };
@@ -1314,6 +1326,16 @@ impl Wirbel {
 
     /// Forgets a window that is gone, or unmapped itself, and moves focus to its neighbour.
     pub fn remove_window(&mut self, window: &Window) {
+        // A parked one that hides itself is no longer parked: it comes back as a new window.
+        if self
+            .vwm
+            .borrow
+            .as_ref()
+            .is_some_and(|borrow| borrow.window == *window)
+        {
+            self.vwm_end_borrow();
+        }
+        self.vwm.parked.retain(|parked| parked.window != *window);
         let held = self.held_windows.len();
         self.held_windows.retain(|other| other != window);
         let known = held != self.held_windows.len() || self.locate(window).is_some();
@@ -1856,6 +1878,15 @@ pub struct XwaylandState {
     pub starts: Vec<Instant>,
     /// Its connection as a Wayland client, once it is ready.
     pub client: Option<smithay::reexports::wayland_server::backend::ClientId>,
+    /// The wirbel binary, to wait for the first X11 program in place of the server. Set by
+    /// `crate::app`; without one the server starts at once.
+    pub waiter: Option<PathBuf>,
+    /// Whether the server of now began as a waiter.
+    pub waiting: bool,
+    /// The types of what Wayland programs hold in the clipboard and the primary selection, for a
+    /// server that starts later.
+    pub clipboard: Option<Vec<String>>,
+    pub primary: Option<Vec<String>>,
 }
 
 /// Per-client data.

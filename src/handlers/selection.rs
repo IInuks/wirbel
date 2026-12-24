@@ -20,6 +20,21 @@ use smithay::{
 
 use crate::Wirbel;
 
+impl Wirbel {
+    /// Tells the X server what the Wayland side holds, now or once there is a server.
+    pub(crate) fn offer_to_x11(&mut self, target: SelectionTarget, types: Option<Vec<String>>) {
+        match target {
+            SelectionTarget::Clipboard => self.xwayland.clipboard = types.clone(),
+            SelectionTarget::Primary => self.xwayland.primary = types.clone(),
+        }
+        if let Some(xwm) = self.xwm.as_mut()
+            && let Err(err) = xwm.new_selection(target, types)
+        {
+            tracing::warn!(?err, ?target, "failed to offer the selection to X11");
+        }
+    }
+}
+
 impl SelectionHandler for Wirbel {
     type SelectionUserData = crate::vwm::clip::Held;
 
@@ -37,11 +52,7 @@ impl SelectionHandler for Wirbel {
         {
             shadow.clipboard += 1;
         }
-        if let Some(xwm) = self.xwm.as_mut()
-            && let Err(err) = xwm.new_selection(target, source.map(|source| source.mime_types()))
-        {
-            tracing::warn!(?err, ?target, "failed to offer the selection to X11");
-        }
+        self.offer_to_x11(target, source.map(|source| source.mime_types()));
     }
 
     /// A Wayland client pastes what an X11 client copied.

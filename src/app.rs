@@ -328,6 +328,9 @@ fn run(
         }
     }
 
+    state.xwayland.waiter = Some(crate::vwm::manager::own_binary())
+        .and_then(|path| std::path::absolute(path).ok())
+        .filter(|path| path.is_file());
     state.start_xwayland();
     tracing::info!(socket = ?state.socket_name, "compositor ready");
     match &options.shadow {
@@ -381,6 +384,13 @@ pub fn main(extensions: Vec<Rc<dyn Extension>>) {
         return;
     }
     let mut args = env::args().skip(1).peekable();
+    if args
+        .peek()
+        .is_some_and(|arg| arg == crate::xwayland::WAIT_OPTION)
+    {
+        let args: Vec<String> = args.skip(1).collect();
+        process::exit(crate::xwayland::wait_for_client(&args));
+    }
     if args.peek().is_some_and(|arg| arg == "macro") {
         let args: Vec<String> = args.skip(1).collect();
         process::exit(crate::macros::main(&args));
@@ -461,6 +471,9 @@ pub fn main(extensions: Vec<Rc<dyn Extension>>) {
         process::exit(1);
     });
 
+    if options.shadow.is_some() {
+        crate::vwm::shadow::limit_drivers();
+    }
     safety::remember_terminal();
     let default_log = (kind == backend::Kind::Drm)
         .then(safety::default_log_path)

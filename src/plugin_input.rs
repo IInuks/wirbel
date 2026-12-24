@@ -35,7 +35,7 @@ use smithay::{
     utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Transform},
 };
 
-use crate::{Wirbel, config::Modifiers};
+use crate::{Wirbel, config::Modifiers, layout::Rect};
 
 /// A button a connection took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,12 +226,18 @@ impl Wirbel {
         width: i32,
         color: [f32; 4],
     ) {
+        // Only what can be seen: every tile costs memory, and a line may be any length.
+        let areas: Vec<Rect> = (0..self.monitors.len())
+            .filter_map(|index| self.monitor_area(index))
+            .collect();
         let drawing = self.plugin_input.drawings.entry(peer).or_default();
         if drawing.fading.is_some() {
             // New lines start a new drawing.
             *drawing = Drawing::default();
         }
-        drawing.paint_line(from, to, f64::from(width.max(1)), color);
+        for clip in &areas {
+            drawing.paint_line(from, to, f64::from(width.max(1)), color, *clip);
+        }
         self.needs_redraw = true;
     }
 
@@ -335,22 +341,26 @@ impl Wirbel {
 }
 
 impl Drawing {
-    /// A round-capped line, its edge smoothed over a pixel.
+    /// The part inside `clip` of a round-capped line, its edge smoothed over a pixel.
     fn paint_line(
         &mut self,
         from: Point<f64, Logical>,
         to: Point<f64, Logical>,
         width: f64,
         color: [f32; 4],
+        clip: Rect,
     ) {
         let radius = width / 2.0;
         let (ax, ay, bx, by) = (from.x, from.y, to.x, to.y);
         let (dx, dy) = (bx - ax, by - ay);
         let length2 = dx * dx + dy * dy;
-        let left = (ax.min(bx) - radius - 1.0).floor() as i32;
-        let top = (ay.min(by) - radius - 1.0).floor() as i32;
-        let right = (ax.max(bx) + radius + 1.0).ceil() as i32;
-        let bottom = (ay.max(by) + radius + 1.0).ceil() as i32;
+        let left = ((ax.min(bx) - radius - 1.0).floor() as i32).max(clip.x);
+        let top = ((ay.min(by) - radius - 1.0).floor() as i32).max(clip.y);
+        let right = ((ax.max(bx) + radius + 1.0).ceil() as i32).min(clip.x + clip.w);
+        let bottom = ((ay.max(by) + radius + 1.0).ceil() as i32).min(clip.y + clip.h);
+        if right <= left || bottom <= top {
+            return;
+        }
         for ty in top.div_euclid(TILE)..=(bottom - 1).div_euclid(TILE) {
             for tx in left.div_euclid(TILE)..=(right - 1).div_euclid(TILE) {
                 let (x0, y0) = (tx * TILE, ty * TILE);

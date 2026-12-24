@@ -22,7 +22,7 @@ use crate::{
     config::Config,
     vwm::{
         cli::{COMMANDS, capture},
-        wait::{Condition, WaitError, wait},
+        wait::{Condition, WaitError, Watcher, look, wait},
     },
 };
 
@@ -41,7 +41,11 @@ pub const HELP: &str =
       create     record a new macro by doing it, see `wirbel vwm create macro`";
 
 /// The real world.
-struct System;
+#[derive(Default)]
+struct System {
+    /// The windows that handlers look at, see `crate::vwm::wait::look`.
+    looks: HashMap<String, Watcher>,
+}
 
 impl Host for System {
     fn command(&mut self, args: &[String]) -> Result<String, String> {
@@ -55,7 +59,10 @@ impl Host for System {
         timeout: Duration,
         tick: &mut dyn FnMut(&mut dyn Host) -> Result<(), String>,
     ) -> Result<String, WaitError> {
-        wait(name, condition, timeout, &mut || tick(&mut System))
+        if timeout.is_zero() {
+            return look(&mut self.looks, name, condition);
+        }
+        wait(name, condition, timeout, &mut || tick(self))
     }
 
     fn print(&mut self, line: &str) {
@@ -142,7 +149,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     }
     let source =
         std::fs::read_to_string(&file).map_err(|err| format!("{}: {err}", file.display()))?;
-    match run_with(&mut System, &source, &file, given) {
+    match run_with(&mut System::default(), &source, &file, given) {
         Ok(Outcome::Exit(code)) => Ok(code),
         Ok(Outcome::Done(value)) => {
             if json {

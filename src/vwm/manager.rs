@@ -329,7 +329,7 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 
 /// The wirbel binary to start a shadow with: this one, or the one of that name if this file was
 /// replaced by an update meanwhile.
-fn own_binary() -> PathBuf {
+pub(crate) fn own_binary() -> PathBuf {
     match env::current_exe() {
         Ok(path) if path.is_file() => path,
         _ => env::args_os()
@@ -343,8 +343,13 @@ impl Manager {
         self.entries.iter().find(|entry| entry.name == name)
     }
 
+    /// Whether a shadow or a parked window goes by this name.
+    pub(crate) fn is_taken(&self, name: &str) -> bool {
+        self.find(name).is_some() || self.parked.iter().any(|parked| parked.name == name)
+    }
+
     /// A free name made of `base` and a number.
-    fn free_name(&self, base: &str) -> String {
+    pub(crate) fn free_name(&self, base: &str) -> String {
         let base: String = base
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -353,7 +358,7 @@ impl Manager {
         let base = if base.is_empty() { "window" } else { &base };
         (1..)
             .map(|n| format!("{base}{n}"))
-            .find(|name| self.find(name).is_none())
+            .find(|name| !self.is_taken(name))
             .unwrap_or_default()
     }
 }
@@ -384,10 +389,7 @@ impl Wirbel {
             return Err(format!("{MAX_SHADOWS} invisible windows run already"));
         }
         let name = match open.name {
-            Some(name)
-                if self.vwm.find(&name).is_some()
-                    || self.vwm.parked.iter().any(|parked| parked.name == name) =>
-            {
+            Some(name) if self.vwm.is_taken(&name) => {
                 return Err(format!("there is an invisible window `{name}` already"));
             }
             Some(name) => name,

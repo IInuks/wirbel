@@ -138,6 +138,8 @@ mod bus {
     /// Larger trees than this are cut: a browser can have tens of thousands of nodes.
     const MAX_ITEMS: usize = 4000;
     const MAX_DEPTH: usize = 40;
+    /// How long a program may take to answer: one that hangs must not hang whoever asks.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
 
     fn fail(what: &str, err: impl std::fmt::Display) -> String {
         format!("accessibility: {what}: {err}")
@@ -159,7 +161,7 @@ mod bus {
                 .strip_prefix("ok ")
                 .ok_or_else(|| answer.strip_prefix("error ").unwrap_or(&answer).to_string())?;
             let session = Builder::address(address)
-                .and_then(Builder::build)
+                .and_then(|builder| builder.method_timeout(PATIENCE).build())
                 .map_err(|err| fail("no session bus of the window", err))?;
             let on = Value::Bool(true);
             for property in ["IsEnabled", "ScreenReaderEnabled"] {
@@ -186,7 +188,7 @@ mod bus {
                 .deserialize()
                 .map_err(|err| fail("bad address", err))?;
             let bus = Builder::address(address.as_str())
-                .and_then(Builder::build)
+                .and_then(|builder| builder.method_timeout(PATIENCE).build())
                 .map_err(|err| fail("cannot connect", err))?;
             Ok(Self { bus })
         }
@@ -284,7 +286,11 @@ mod bus {
                 if items.len() >= MAX_ITEMS {
                     break;
                 }
+                let asked = std::time::Instant::now();
                 items.push(self.item(&at, depth));
+                if asked.elapsed() >= PATIENCE {
+                    return Err("accessibility: a program does not answer".into());
+                }
                 if depth < MAX_DEPTH {
                     stack.extend(
                         self.children(&at)

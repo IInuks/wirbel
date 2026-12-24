@@ -444,12 +444,28 @@ impl Config {
     }
 
     /// Whether the window of `app_id` keeps this key from the binds (see `PassKey`).
-    pub fn passes_key(&self, app_id: &str, modifiers: Modifiers, handle: &KeysymHandle<'_>) -> bool {
-        self.passes_syms(app_id, modifiers, &handle.modified_syms(), &handle.raw_syms())
+    pub fn passes_key(
+        &self,
+        app_id: &str,
+        modifiers: Modifiers,
+        handle: &KeysymHandle<'_>,
+    ) -> bool {
+        self.passes_syms(
+            app_id,
+            modifiers,
+            &handle.modified_syms(),
+            &handle.raw_syms(),
+        )
     }
 
     /// `passes_key` by symbols, as `action_for_syms`.
-    pub fn passes_syms(&self, app_id: &str, modifiers: Modifiers, produced: &[Keysym], raw: &[Keysym]) -> bool {
+    pub fn passes_syms(
+        &self,
+        app_id: &str,
+        modifiers: Modifiers,
+        produced: &[Keysym],
+        raw: &[Keysym],
+    ) -> bool {
         !app_id.is_empty()
             && self.pass_keys.iter().any(|pass| {
                 pass.app_id.eq_ignore_ascii_case(app_id)
@@ -557,6 +573,10 @@ pub fn parse_modifiers(value: &str) -> Result<Modifiers, String> {
 
 /// A key by its xkb name, as the second field of a bind.
 pub fn parse_key(name: &str) -> Result<Keysym, String> {
+    // xkbcommon panics on it.
+    if name.contains('\0') {
+        return Err("a key name with a zero byte".into());
+    }
     let mut chars = name.chars();
     let key = match (chars.next(), chars.next()) {
         // Letters are stored in lower case, which is what an unshifted key produces.

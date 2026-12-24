@@ -78,6 +78,7 @@ impl XdgShellHandler for Wirbel {
         match (window, monitor) {
             (Some(window), Some(monitor)) => {
                 if self.locate(&window).is_some_and(|(m, _)| m != monitor) {
+                    self.shift_floating(&window, monitor);
                     self.send_to_monitor(&window, monitor, None);
                 }
             }
@@ -91,12 +92,17 @@ impl XdgShellHandler for Wirbel {
         self.full_request(&surface, None);
     }
 
+    // Both do nothing to a fullscreen window, says the protocol, but are owed an answer.
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        self.full_request(&surface, Some(FullKind::Maximized));
+        if !self.stays_fullscreen(&surface) {
+            self.full_request(&surface, Some(FullKind::Maximized));
+        }
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        self.full_request(&surface, None);
+        if !self.stays_fullscreen(&surface) {
+            self.full_request(&surface, None);
+        }
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -178,6 +184,23 @@ impl Wirbel {
             _ => {}
         }
         self.floating_commit(&window);
+    }
+
+    /// Whether the window is fullscreen or asked to start so. Then it gets its configure here.
+    fn stays_fullscreen(&self, surface: &ToplevelSurface) -> bool {
+        let fullscreen = match self.find_window(surface.wl_surface()) {
+            Some(window) if self.locate(&window).is_some() => {
+                self.full_kind(&window) == Some(FullKind::Fullscreen)
+            }
+            // The window hook decides about the windows it holds.
+            Some(_) => false,
+            None => surface
+                .with_pending_state(|state| state.states.contains(xdg_toplevel::State::Fullscreen)),
+        };
+        if fullscreen && surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+        fullscreen
     }
 
     /// Clients change between normal, fullscreen and maximized. Before the initial commit the

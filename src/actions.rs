@@ -220,6 +220,8 @@ impl Wirbel {
         if w == index {
             return;
         }
+        // The pointer may be on another output, which must not switch its workspace then.
+        self.active_monitor = m;
         let monitor = &mut self.monitors[m];
         let Some(placement) = monitor.workspaces[w].take(&window) else {
             return;
@@ -259,16 +261,28 @@ impl Wirbel {
         let Some(window) = self.focused.clone() else {
             return;
         };
-        let Some(target) = self.monitor_in_direction(direction) else {
+        // From where the window is; the pointer may be on another output.
+        let Some((m, _)) = self.locate(&window) else {
             return;
         };
-        // A floating window keeps its offset to the output.
-        if let (Some(from), Some(to)) = (
-            self.monitor_area(self.active_monitor),
-            self.monitor_area(target),
-        ) && let Some(entry) = self
-            .workspace_of_mut(&window)
-            .and_then(|workspace| workspace.floating_entry_mut(&window))
+        let pointer_on = std::mem::replace(&mut self.active_monitor, m);
+        let Some(target) = self.monitor_in_direction(direction) else {
+            self.active_monitor = pointer_on;
+            return;
+        };
+        self.shift_floating(&window, target);
+        self.send_to_monitor(&window, target, None);
+        self.set_focus(Some(window));
+        self.warp_to_focus();
+    }
+
+    /// Moves a floating window to the same offset on another monitor, before it goes there.
+    pub(crate) fn shift_floating(&mut self, window: &Window, target: usize) {
+        let from = self.locate(window).and_then(|(m, _)| self.monitor_area(m));
+        if let (Some(from), Some(to)) = (from, self.monitor_area(target))
+            && let Some(entry) = self
+                .workspace_of_mut(window)
+                .and_then(|workspace| workspace.floating_entry_mut(window))
         {
             let moved = Rect::new(
                 entry.rect.x - from.x + to.x,
@@ -278,9 +292,6 @@ impl Wirbel {
             );
             entry.rect = moved.clamped_into(to);
         }
-        self.send_to_monitor(&window, target, None);
-        self.set_focus(Some(window));
-        self.warp_to_focus();
     }
 
     /// Moves `window` to the shown workspace of another monitor, at the same global position if

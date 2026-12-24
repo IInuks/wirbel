@@ -269,14 +269,48 @@ where
     R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture> + Bind<GlesTexture>,
     R::TextureId: Clone + Texture + 'static,
 {
-    for (shot, window) in std::mem::take(&mut state.vwm.parked_shots) {
-        let answer = window_picture(renderer, &window).and_then(|(pixels, size)| {
-            let part = crop(size, shot.region).ok_or("the region is outside the picture")?;
-            write_picture(&shot.path, &pixels, size.0, part)?;
+    let shots = std::mem::take(&mut state.vwm.parked_shots);
+    if shots.is_empty() {
+        return;
+    }
+    for (shot, window) in shots {
+        let peer = shot.peer;
+        let picture = window_picture(renderer, &window);
+        // Compressing and writing takes longer than a frame, and this is the desktop's loop.
+        let started = state.reply_sender().and_then(|replies| {
+            let (pixels, size) = picture?;
+            std::thread::Builder::new()
+                .name("shot".into())
+                .spawn(move || {
+                    let answer = answer(&shot, &pixels, size);
+                    let _ = replies.send((peer, answer));
+                })
+                .map_err(|err| format!("no thread for the picture: {err}"))?;
+            Ok(())
+        });
+        if let Err(err) = started {
+            state.ipc.reply(peer, &format!("error {err}"));
+        }
+    }
+    free_pictures(renderer);
+}
+
+/// Writes the picture someone asked for. Returns what they get to hear.
+fn answer(shot: &Shot, pixels: &[u8], size: (i32, i32)) -> String {
+    let written = crop(size, shot.region)
+        .ok_or_else(|| "the region is outside the picture".to_string())
+        .and_then(|part| {
+            write_picture(&shot.path, pixels, size.0, part)?;
             Ok(format!("ok {}x{}", part.2, part.3))
         });
-        let answer = answer.unwrap_or_else(|err: String| format!("error {err}"));
-        state.ipc.reply(shot.peer, &answer);
+    written.unwrap_or_else(|err| format!("error {err}"))
+}
+
+/// The renderer frees dropped textures only with its next frame, which a still window may not
+/// need for a long time.
+fn free_pictures<R: Renderer>(renderer: &mut R) {
+    if let Err(err) = renderer.cleanup_texture_cache() {
+        tracing::debug!(%err, "failed to free the textures of pictures");
     }
 }
 
@@ -293,19 +327,14 @@ pub fn take(state: &mut Wirbel, renderer: &mut GlesRenderer, output: &Output) {
         }
         let picture = picture(state, renderer, output, cursor);
         for shot in due {
-            let answer = picture
-                .as_ref()
-                .map_err(String::clone)
-                .and_then(|(pixels, size)| {
-                    let part =
-                        crop(*size, shot.region).ok_or("the region is outside the picture")?;
-                    write_picture(&shot.path, pixels, size.0, part)?;
-                    Ok(format!("ok {}x{}", part.2, part.3))
-                });
-            let answer = answer.unwrap_or_else(|err: String| format!("error {err}"));
+            let answer = match &picture {
+                Ok((pixels, size)) => answer(shot, pixels, *size),
+                Err(err) => format!("error {err}"),
+            };
             state.ipc.reply(shot.peer, &answer);
         }
     }
+    free_pictures(renderer);
 }
 
 #[cfg(test)]

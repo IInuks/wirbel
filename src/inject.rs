@@ -117,6 +117,10 @@ fn dead_key_for(c: char) -> Option<(u32, char)> {
 
 /// A key name as the requests take it: one character as it is, case included, or a keysym name.
 pub fn parse_keysym(name: &str) -> Result<Keysym, String> {
+    // xkbcommon panics on it.
+    if name.contains('\0') {
+        return Err("a key name with a zero byte".into());
+    }
     let mut chars = name.chars();
     let key = match (chars.next(), chars.next()) {
         (Some(c), None) => xkb::utf32_to_keysym(c as u32),

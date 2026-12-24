@@ -95,9 +95,11 @@ fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
 impl Wirbel {
     /// Puts text in the clipboard.
     pub fn clip_set(&mut self, text: Vec<u8>) {
-        let types = TEXT_TYPES.iter().map(|name| name.to_string()).collect();
+        let types: Vec<String> = TEXT_TYPES.iter().map(|name| name.to_string()).collect();
         let held: Held = Some(Arc::new(text));
-        set_data_device_selection(&self.display_handle, &self.seat, types, held);
+        set_data_device_selection(&self.display_handle, &self.seat, types.clone(), held);
+        // Smithay reports only what clients copy.
+        self.offer_to_x11(SelectionTarget::Clipboard, Some(types));
         if let Some(shadow) = self.shadow.as_mut() {
             shadow.clipboard += 1;
         }

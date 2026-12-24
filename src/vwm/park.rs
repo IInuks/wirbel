@@ -64,7 +64,7 @@ pub struct Parked {
 
 /// A parked window that has the keyboard and the pointer for a moment.
 pub struct Borrow {
-    window: Window,
+    pub(crate) window: Window,
     /// Where the pointer of the user was, to put it back there.
     pointer_before: Point<f64, Logical>,
     /// Keys and buttons pressed in the window and not yet let go.
@@ -92,23 +92,6 @@ impl Wirbel {
         alive.map(|parked| parked.window.clone()).collect()
     }
 
-    fn free_parked_name(&self, base: &str) -> String {
-        let base: String = base
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .take(24)
-            .collect();
-        let base = if base.is_empty() { "window" } else { &base };
-        let taken = |name: &str| {
-            self.vwm.find(name).is_some()
-                || self.vwm.parked.iter().any(|parked| parked.name == name)
-        };
-        (1..)
-            .map(|n| format!("{base}{n}"))
-            .find(|name| !taken(name))
-            .unwrap_or_default()
-    }
-
     /// Takes a window of the layout out of sight. Returns its name.
     pub fn vwm_adopt(&mut self, window: &Window, name: Option<&str>) -> Result<String, String> {
         if self.is_parked(window) {
@@ -123,14 +106,11 @@ impl Wirbel {
                     "`{name}` cannot be a name: letters, digits, - and _"
                 ));
             }
-            Some(name)
-                if self.vwm.find(name).is_some()
-                    || self.vwm.parked.iter().any(|p| p.name == name) =>
-            {
+            Some(name) if self.vwm.is_taken(name) => {
                 return Err(format!("there is an invisible window `{name}` already"));
             }
             Some(name) => name.to_string(),
-            None => self.free_parked_name(&window_names(window).1),
+            None => self.vwm.free_name(&window_names(window).1),
         };
         // Out of the layout as if it had closed, but it stays known as a held window.
         let next = self.workspace_of_mut(window).and_then(|workspace| {
