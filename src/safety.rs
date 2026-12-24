@@ -32,6 +32,8 @@ use std::{
 
 use smithay::reexports::calloop::LoopSignal;
 
+use crate::backend::devices::lacks_key;
+
 /// How long a clean stop may take before the process exits regardless.
 pub const GRACE: Duration = Duration::from_secs(5);
 /// The main loop silent for this long gets a line in the log.
@@ -525,6 +527,10 @@ pub fn watch_keyboards(
                     let paths = devices.clone().unwrap_or_else(keyboard_paths);
                     for path in paths {
                         if keyboards.iter().any(|keyboard| keyboard.path == path) {
+                            continue;
+                        }
+                        // Opening each device again and again only to close it is slow.
+                        if scan && lacks_key(&path, KEY_BACKSPACE) {
                             continue;
                         }
                         let file = open_keyboard(&path).filter(|file| !scan || has_backspace(file));

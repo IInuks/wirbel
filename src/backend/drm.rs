@@ -80,7 +80,10 @@ use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 
 use crate::{
     Wirbel,
-    backend::pacing::{Pacing, Presented},
+    backend::{
+        devices::UsefulDevices,
+        pacing::{Pacing, Presented},
+    },
     cursor::Cursors,
     handlers::Capturer,
     monitor::{self, ModeInfo},
@@ -1190,7 +1193,7 @@ fn insert_input_sources(
         (this.session.clone(), this.session.seat())
     };
     let mut libinput =
-        Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.into());
+        Libinput::new_with_udev(UsefulDevices(LibinputSessionInterface::from(session)));
     libinput
         .udev_assign_seat(&seat)
         .map_err(|()| "libinput cannot use this seat")?;

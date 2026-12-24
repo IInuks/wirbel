@@ -1,5 +1,6 @@
 //! Backends connect the compositor to a display and input devices.
 
+pub mod devices;
 pub mod drm;
 pub mod headless;
 pub mod pacing;
